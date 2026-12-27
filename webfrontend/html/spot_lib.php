@@ -40,6 +40,7 @@ require_once __DIR__ . '/haus_bereiche.php';     // gemeinsame Bereiche unter ha
  * (Regeln/07 Nr. 15), byteweise gleich mit der Stammfassung aus Spotpreis Tibber 0.9.33 - nur reine Funktionen
  * hanb_*(), kein Netz, keine Datei; antwortet bei direktem Aufruf mit 403. */
 require_once __DIR__ . '/haus_anbieter.php';
+require_once __DIR__ . '/gesund.php';
 
 /** Anzahl der Schaltregeln. Vier decken Wallbox, Speicher, Warmwasser und
  *  Waermepumpe ab - mehr macht die Oberflaeche unuebersichtlich. */
@@ -470,7 +471,7 @@ function spot_config($erzeugen = null) {
      * Selbstheilung, die schweigt, ist von einem Datenverlust nicht zu
      * unterscheiden. */
     $sp_roh = is_file($p['config']) ? (string) @file_get_contents($p['config']) : '';
-    $sp_leer = (trim($sp_roh) === '' || trim($sp_roh) === '{}');
+    $sp_leer = in_array(trim($sp_roh), array('', '{}', '[]'), true);
     $sp_kaputt = (!$sp_leer && !is_array(json_decode($sp_roh, true)));
     /* C2 (Pruefbericht code, Befund 2) und I1: aus der Zweitschrift wird nur
      * geheilt, wenn sie BRAUCHBAR ist - lesbares JSON-Objekt mit Inhalt - und
@@ -739,9 +740,12 @@ function spot_config_normalisieren($cfg) {
     return $cfg;
 }
 
-function spot_tmpdir() {
+/** spot_tmpdir(false): der Ordner wird in diesem Aufruf nicht angelegt (Healthcheck). */
+function spot_tmpdir($anlegen = null) {
+    static $an = true;
+    if ($anlegen !== null) { $an = (bool) $anlegen; }
     $p = spot_paths();
-    if (!is_dir($p['tmp'])) {
+    if ($an && !is_dir($p['tmp'])) {
         @mkdir($p['tmp'], 0775, true);
     }
     return $p['tmp'];
@@ -960,7 +964,7 @@ function spot_konfig_lage_jetzt() {
         return $zweit;
     }
     $roh = trim((string) @file_get_contents($p['config']));
-    if ($roh === '' || $roh === '{}') {
+    if (in_array($roh, array('', '{}', '[]'), true)) {
         return $zweit;
     }
     $d = json_decode($roh, true);
@@ -3159,9 +3163,8 @@ function spot_mqtt_gateway_info()
     if (!is_array($d) || !isset($d['Mqtt']) || !is_array($d['Mqtt'])) {
         return null;
     }
-    $auto = isset($d['Mqtt']['Gatewayautostart']) ? $d['Mqtt']['Gatewayautostart'] : '';
     return array(
-        'autostart' => in_array((string) $auto, array('1', 'true'), true),
+        'autostart' => gesund_autostart(isset($d['Mqtt']['Gatewayautostart']) ? $d['Mqtt']['Gatewayautostart'] : null),
         'fassung'   => isset($d['Mqtt']['Gatewayversion']) ? (int) $d['Mqtt']['Gatewayversion'] : 0,
     );
 }
@@ -4614,60 +4617,29 @@ function spot_mqtt_v2_haken_lage($cfg = null) {
     if ((int) $gw['fassung'] < 2) {
         return array(2, spot_t('PRUEFTEXT.V2_HAKEN_V1'));
     }
-    $p = spot_paths();
-    $d = @json_decode((string) @file_get_contents($p['lbhome'] . '/config/system/subscriptions.json'), true);
-    if (!is_array($d)) {
+    $abo = gesund_abos(gesund_json(spot_paths()['lbhome'] . '/config/system/subscriptions.json'));
+    if ($abo === null) {
         return array(2, spot_t('PRUEFTEXT.V2_HAKEN_UNKLAR'));
     }
-    $liste = array();
-    foreach (array('Subscriptions', 'subscriptions') as $s) {
-        if (isset($d[$s]) && is_array($d[$s])) {
-            $liste = $d[$s];
-            break;
-        }
+    $soll = spot_mqtt_v2_haken_soll($cfg, $abo);
+    list($ok, $fehlt, $ohne) = gesund_haken_abgleich($soll, $abo);
+    if ($ok === 1) {
+        return array(1, sprintf(spot_t('PRUEFTEXT.V2_HAKEN_OK'), count($soll), count(spot_mqtt_noncached())));
     }
-    $abo = array();
-    foreach ($liste as $e) {
-        if (!is_array($e)) {
-            continue;
-        }
-        $id = '';
-        foreach (array('Id', 'id', 'Topic', 'topic') as $k) {
-            if (isset($e[$k]) && is_string($e[$k])) {
-                $id = $e[$k];
-                break;
-            }
-        }
-        if ($id === '') {
-            continue;
-        }
-        $nc = false;
-        foreach (array('Noncached', 'noncached') as $k) {
-            if (isset($e[$k])) {
-                $nc = ($e[$k] === true || in_array(strtolower(trim((string) $e[$k])), array('1', 'true', 'yes', 'on'), true));
-            }
-        }
-        $abo[$id] = $nc;
-    }
+    return array(0, sprintf(spot_t('PRUEFTEXT.V2_HAKEN_FEHLT'), $fehlt ? gesund_aufzaehlung($fehlt) : '-',
+        $ohne ? gesund_aufzaehlung($ohne) : '-'));
+}
+
+/** Die Haken, die im Gateway V2 stehen sollen (gesund_haken_abgleich()). Ein zusaetzliches "Noncached" schadet nicht und gilt als gewollt. */
+function spot_mqtt_v2_haken_soll($cfg, array $abo) {
     $pf = spot_mqtt_praefix($cfg);
     $nc = array_flip(spot_mqtt_noncached());
-    $alle = array_keys(spot_mqtt_eingang_felder());
-    $fehlt = array();
-    $ohne = array();
-    foreach ($alle as $t) {
+    $aus = array();
+    foreach (array_keys(spot_mqtt_eingang_felder()) as $t) {
         $id = $pf . '/' . $t;
-        if (!array_key_exists($id, $abo)) {
-            $fehlt[] = $id;
-        } elseif (isset($nc[$t]) && !$abo[$id]) {
-            $ohne[] = $id;
-        }
+        $aus[] = array('thema' => $id, 'name' => $id, 'noncached' => isset($nc[$t]) || !empty($abo[$id]));
     }
-    if (!$fehlt && !$ohne) {
-        return array(1, sprintf(spot_t('PRUEFTEXT.V2_HAKEN_OK'), count($alle), count($nc)));
-    }
-    return array(0, sprintf(spot_t('PRUEFTEXT.V2_HAKEN_FEHLT'),
-        $fehlt ? implode(', ', array_slice($fehlt, 0, 8)) . (count($fehlt) > 8 ? ' ...' : '') : '-',
-        $ohne ? implode(', ', array_slice($ohne, 0, 8)) . (count($ohne) > 8 ? ' ...' : '') : '-'));
+    return $aus;
 }
 
 /**
@@ -5023,7 +4995,9 @@ function spot_webport() {
 function spot_ansage_pruefzeile($offen) {
     $k = spot_ansage_k();
     $k['e'] = function ($s) { return (string) $s; };
-    list($st, $text) = ansage_pruefzeile(spot_ansage_pruefblock(), (bool) $offen, $k);
+    $b = spot_ansage_pruefblock();
+    spot_tts(spot_lade_roh() ?: array());   // merkt den Mangel des gespeicherten Blocks, spot_config() hat ihn schon bereinigt
+    list($st, $text) = ansage_pruefzeile($b, (bool) $offen, $k);
     return array($st === 1 ? 1 : ($st === 0 ? 0 : 2), $text);
 }
 
@@ -6576,7 +6550,7 @@ function spot_selbsttest($endpunkt_pruefen = false)
     }
     /* Gruppe 27 (1.2.39): Anbieter haus/strompreis, Speicherstand aus dem Haus (V1) und Befehlsbruecke (V3) - nur hier,
      * also nur im geoeffneten Reiter Test und auf ?selftest=1 (Regeln/04 :397). Hinten angehaengt; "aus" ist ein
-     * Strich, kein Kreuz. Der healthcheck liest dieselben Zeilen (spot_gesundheit()). */
+     * Strich, kein Kreuz. */
     list($sp_hok, $sp_htext) = spot_haus_testzeile($cfg);
     $add('PRUEF.HAUS', $sp_hok, $sp_htext);
     list($sp_qok, $sp_qtext) = spot_speicher_testzeile($cfg);
@@ -7406,7 +7380,7 @@ function spot_haus_testzeile($cfg)
     }
     $alter = max(0, time() - (int) $sz['zeit']);
     if ((string) $sz['lage'] !== 'ok') {
-        return array(0, $vor . sprintf(spot_t('HAUS.T_BROKER'), (string) $sz['lage'], $alter));
+        return array(0, $vor . sprintf(spot_t('HAUS.T_BROKER'), spot_t('HAUS.G_' . strtoupper((string) $sz['lage'])), $alter));
     }
     $n = isset($sz['n']) ? (int) $sz['n'] : 0;
     $ab = isset($sz['ab']) ? (int) $sz['ab'] : -1;
@@ -7477,7 +7451,7 @@ function spot_haus_waehlen($cfg)
         (isset($c['strompreis']) && is_array($c['strompreis'])) ? $c['strompreis'] : array(), time());
     $r = spot_haus_sitzung(array('haus/strompreis/anbieter' => array(SPOT_HAUS_NAME, true)), array(), array(), 0);
     if ($r['lage'] !== 'ok' || $r['gesendet'] < 1) {
-        return array(sprintf(spot_t('HAUS.W_BROKER'), $r['lage']), 'warn');
+        return array(sprintf(spot_t('HAUS.W_BROKER'), spot_t('HAUS.G_' . ($r['lage'] === 'ok' ? 'KEIN_BROKER' : strtoupper((string) $r['lage'])))), 'warn');
     }
     spot_haus_zustand_setzen($z);
     @unlink(spot_haus_merker_datei());
@@ -8004,50 +7978,59 @@ function spot_laufender_monat($jetzt = null)
     return null;
 }
 
-/* ---------- V4: bin/healthcheck (Entwurf 3.5; E-E11) ---------- */
+/* ---------- Healthcheck (gesund.php) ---------- */
 
-/**
- * Die Auskunft fuer den LoxBerry-Healthcheck: array(Status, Text). Kein Abruf bei aWATTar, kein Broker, nichts angelegt
- * (der Aufrufer schaltet spot_nur_lesen() und spot_nur_zwischenspeicher() ein). Stufen nach LoxBerry: 3 Fehler
- * (Minutenlauf steht laenger als 15 min, Konfiguration kaputt), 4 Warnung (keine Preise fuer heute, ein Kreuz der
- * Selbstpruefung, Bruecke soll laufen und haengt, Anbieter an und letzte Haus-Sitzung nicht ok), 6 Hinweis (nach 15 Uhr
- * noch keine Preise fuer morgen, Speicherquelle schweigt), sonst 5.
- */
-function spot_gesundheit()
+/** Zeilen der Selbstpruefung, die im Healthcheck eine Warnung sind. */
+function spot_gesund_kreuze()
+{
+    $melden = array('HAUSBEREICH.F_TEST' => 4, 'PRUEF.MARSTEK' => 4, 'PRUEF.SPRECHEN' => 4,
+                    'PRUEF.HAUS' => gesund_hochfahren('') === null ? 4 : 6);
+    $aus = array();
+    foreach (spot_selbsttest(false) as $z) {
+        if ((int) $z['ok'] === 0 && isset($melden[$z['schluessel']])) {
+            $aus[] = array($melden[$z['schluessel']], spot_t($z['schluessel']) . ' ' . $z['text']);
+        }
+    }
+    return $aus;
+}
+
+/** Die Fakten fuer den Healthcheck. aWATTar veroeffentlicht einmal am Tag: Nach 48 Stunden fehlen zwei Tage. */
+function spot_gesund_lage()
 {
     $cfg = spot_config();
     $lage = spot_konfig_lage();
-    $puls = spot_cron_puls();
-    if ($lage === 'kaputt' || $lage === 'zweit_kaputt') {
-        return array(3, spot_t('HEALTH.KONFIG'));
+    $aus = array('bereit' => $lage !== 'vorgabe', 'befunde' => array());
+    if (!$aus['bereit']) {
+        $aus['befunde'][] = gesund_b_einrichten();
+        return $aus;
     }
-    if ($puls <= 0 || time() - $puls > 900) {
-        return array(3, $puls <= 0 ? spot_t('HEALTH.NIE') : sprintf(spot_t('HEALTH.STEHT'), (int) round((time() - $puls) / 60)));
+    $abruf = -1;
+    foreach (glob(spot_datadir() . '/markt_*.json') ?: array() as $f) {
+        $a = gesund_dateialter($f);
+        if ($abruf < 0 || $a < $abruf) { $abruf = $a; }
     }
     $st = spot_state();
-    $warn = array();
-    $hinweis = array();
-    if (empty($st['ok'])) { $warn[] = spot_t('HEALTH.KEINE_PREISE'); }
-    $kreuze = array();
-    foreach (spot_selbsttest(false) as $z) {
-        if ((int) $z['ok'] === 0) { $kreuze[] = spot_t($z['schluessel']); }
-    }
-    if ($kreuze) { $warn[] = sprintf(spot_t('HEALTH.KREUZE'), count($kreuze), implode('; ', $kreuze)); }
-    if (!empty($cfg['haus_strompreis_ein']) && !empty($cfg['mqtt_enabled'])) {
-        $sz = json_decode((string) @file_get_contents(spot_haus_sitzung_datei()), true);
-        if (!is_array($sz) || (string) (isset($sz['lage']) ? $sz['lage'] : '') !== 'ok'
-                || time() - (int) $sz['zeit'] > 300) {
-            $warn[] = spot_t('HEALTH.HAUS');
-        }
-    }
-    if (empty($st['tomorrow_ok']) && (int) date('G') >= 15) { $hinweis[] = spot_t('HEALTH.MORGEN'); }
-    $q = spot_speicher_quelle($cfg);
-    if (!empty($cfg['haus_speicher_ein']) && $q[0] !== 'haus') { $hinweis[] = spot_t('HEALTH.SPEICHER'); }
-    $grund = sprintf(spot_t('HEALTH.OK'), !empty($st['ok']) ? (int) $st['heute']['n'] : 0,
-                     !empty($st['tomorrow_ok']) ? (int) $st['morgen']['n'] : 0, max(0, time() - $puls));
-    if ($warn) { return array(4, implode(' ', $warn) . ' ' . $grund); }
-    if ($hinweis) { return array(6, implode(' ', $hinweis) . ' ' . $grund); }
-    return array(5, $grund);
+    $q = spot_speicher_testzeile($cfg);
+    $lg = spot_lastgang();
+    $lade = array_column(spot_lade_beanstandungen($cfg), 'feld');
+    $aus['befunde'] = array_merge(array(
+        gesund_b_konfig($lage === 'zweit_kaputt'),
+        gesund_b_alter('LAUF', gesund_dateialter(spot_datadir() . '/laufzaehler'), 900),
+        gesund_b_alter('ABRUF', $abruf, 2 * 86400),
+        gesund_b_rechte(spot_paths()['config']),
+        empty($st['ok']) ? array(gesund_hochfahren('') === null ? 4 : 6, spot_t('GESUND.KEINE_PREISE')) : null,
+        empty($st['tomorrow_ok']) && (int) date('G') >= 15 ? array(6, spot_t('GESUND.MORGEN')) : null,
+        !empty($cfg['haus_speicher_ein']) && $q[0] !== 1 ? array(6, spot_t('PRUEF.SPEICHER') . ' ' . $q[1]) : null,
+        $lg['meldung'] !== '' ? array(6, spot_t('PRUEF.LASTGANG') . ' '
+            . sprintf(spot_t('PRUEFTEXT.LASTGANG_FEHLER'), spot_t('PLANMELD.' . $lg['meldung']))) : null,
+        $lade ? array(4, sprintf(spot_t('GESUND.LADE'), gesund_aufzaehlung($lade))) : null,
+    ), spot_gesund_kreuze());
+    $aus['gut'] = gesund_gut('ABRUF', $abruf, sprintf(spot_t('GESUND.GUT'), !empty($st['ok']) ? (int) $st['heute']['n'] : 0,
+        !empty($st['tomorrow_ok']) ? (int) $st['morgen']['n'] : 0));
+    $aus['mqtt'] = empty($cfg['mqtt_enabled']) ? '' : 'udp';
+    $aus['haken'] = empty($cfg['mqtt_enabled']) ? null
+        : spot_mqtt_v2_haken_soll($cfg, (array) gesund_abos(gesund_json(spot_paths()['lbhome'] . '/config/system/subscriptions.json')));
+    return $aus;
 }
 
 /**
