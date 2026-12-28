@@ -8,6 +8,13 @@ per MQTT und als JSON — mit stündlicher Sprachansage und Push-Auslöser.
 Kein Konto, kein API-Key, keine Cloud-Bindung. Kompatibel mit LoxBerry 3.x und
 **LoxBerry 4** (reines PHP, läuft mit PHP 7.4 und 8.x).
 
+## Neu in 1.2.63
+
+- **Behoben – Preis zu jeder ausgewählten Stunde:** Die Sperre („Dieselbe Meldung frühestens wieder nach“) traf auch den stündlichen Preis. Mit der Vorgabe von 60 Minuten fehlte bei SignalBot etwa jede dritte Stunde. Jetzt kommt er zu jeder ausgewählten Stunde, als Meldung und als Ansage.
+- **Ansagen und SignalBot:** Steht dieselbe Meldung mehrfach in der Warteliste, geht sie nur einmal hinaus. Was während einer laufenden Ansage dazukommt, geht gleich danach hinaus und bleibt nicht liegen.
+- **Behoben – Speicherkarte voll:** Ist auf der Speicherkarte kein Platz mehr, meldet der Schwellen-Push jetzt trotzdem, wenn der Preis unter die Schwelle fällt oder wieder darüber steigt, und zwar einmal je Wechsel. Bisher blieb er dann aus, und im Protokoll stand jede Minute dieselbe Zeile.
+- **Healthcheck bei voller oder gesperrter Speicherkarte:** Lassen sich Daten- oder Konfigurationsordner des Plugins nicht beschreiben, nennt der Healthcheck das jetzt als Warnung.
+
 ## Neu in 1.2.62
 
 - **Healthcheck in allen Plugins gleich:** Der Healthcheck läuft jetzt über ein gemeinsames Modul. Die Meldungen gibt es in Deutsch und Englisch, ein Fehler nennt den Namen des Plugins, und bricht die Selbstprüfung ab, steht das da statt eines Fragezeichens. Fehlende Haken im MQTT-Gateway V2 sind nur noch ein Hinweis, keine Warnung mehr.

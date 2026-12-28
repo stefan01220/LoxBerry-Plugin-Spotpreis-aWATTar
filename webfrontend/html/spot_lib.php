@@ -763,7 +763,7 @@ function spot_datadir() {
  * Merker, die einen Neustart ueberstehen muessen.
  *
  * spot_tmpdir() zeigt auf /tmp/spotpreis - und /tmp ist auf dem LoxBerry
- * fluechtig. Fuer Merker, die nur ein paar Minuten gelten (ptest, said_,
+ * fluechtig. Fuer Merker, die nur ein paar Minuten gelten (ptest, said,
  * mqtt_letzte.json), ist das genau richtig: nach einem Neustart soll wieder von vorn
  * begonnen werden.
  *
@@ -787,19 +787,11 @@ function spot_merker($name) {
 
 /**
  * Ist der Merker gesetzt? Wenn nicht, wird er gesetzt und true zurueckgegeben.
- * Alles in einem Schritt, damit zwei gleichzeitige Laeufe nicht beide
- * "noch nicht geschehen" sehen.
+ * Nur aus dem Minutenlauf rufen: dessen Sperre haelt einen zweiten fern.
  */
 function spot_merker_setzen($name) {
     $f = spot_merker($name);
-    // 'x' schlaegt fehl, wenn die Datei schon da ist - unteilbar im Dateisystem.
-    $fh = @fopen($f, 'x');
-    if ($fh === false) {
-        return false;
-    }
-    fwrite($fh, date('c') . "\n");
-    fclose($fh);
-    return true;
+    return meld_merker_lesen($f) === '' && !is_file($f) && meld_merker_schreiben($f, date('c')) !== '';
 }
 
 /* ==================================================================
@@ -4805,19 +4797,12 @@ function spot_ansage_warte($fn)
 {
     $d = spot_paths()['datadir'];
     if (!is_dir($d)) { @mkdir($d, 0775, true); }
-    $f = $d . '/ansage_warte.json';
-    $h = @fopen($f, 'c+');
-    if ($h === false) { return null; }
-    if (!flock($h, LOCK_EX)) { fclose($h); return null; }
+    $h = meld_auf($d . '/ansage_warte.json');
+    if ($h === null) { return null; }
     $alt = json_decode((string) stream_get_contents($h), true);
     list($neu, $erg) = call_user_func($fn, is_array($alt) ? $alt : array());
-    rewind($h);
-    ftruncate($h, 0);
-    fwrite($h, (string) json_encode($neu));
-    fflush($h);
-    flock($h, LOCK_UN);
+    meld_fuellen($h, $neu);
     fclose($h);
-    @chmod($f, 0600);
     return $erg;
 }
 
@@ -4913,11 +4898,11 @@ function spot_ansage_direkt($text, array $e = array(), $tts = null)
  * Der Sender: eigene Sperre, nimmt die Warteliste und spricht nach den Regeln. "aus" und "kein Ziel eingerichtet" hinterlassen keine Zeile;
  * ein gescheitertes Ziel genau eine je Aenderung (ab Werk EIN darf kein Protokoll vollaufen). Text und Token stehen nie im Protokoll.
  */
-function spot_ansage_senden($jetzt = null)
+function spot_ansage_senden($jetzt = null, $noch = 20)
 {
     $d = spot_paths()['datadir'];
     if (!is_dir($d)) { @mkdir($d, 0775, true); }
-    $fh = @fopen($d . '/ansage_senden.lock', 'c');
+    $fh = @fopen(meld_ort($d . '/ansage_senden.lock'), 'c');
     if ($fh === false || !flock($fh, LOCK_EX | LOCK_NB)) { return 'laeuft'; }
     $erg = 'nichts';
     $l = spot_ansage_warte(function ($alt) { return array(array(), $alt); });
@@ -4926,6 +4911,7 @@ function spot_ansage_senden($jetzt = null)
     foreach (is_array($l) ? $l : array() as $e) {
         if (is_array($e) && isset($e['zeit']) && $jetzt - (int) $e['zeit'] <= SPOT_ANSAGE_HOECHSTALTER) { $frisch[] = $e; }
     }
+    $frisch = meld_ueberholt($frisch);
     if ($frisch) {
         $conf = spot_config();
         spot_ansage_token_pflegen($conf);
@@ -4939,12 +4925,14 @@ function spot_ansage_senden($jetzt = null)
             $lage = $a['r']['stand'] === 1 ? 'gesprochen' : ansage_kurz($a['r']);
             if ($a['r']['stand'] === 1 || (string) @file_get_contents($merk) !== $lage) { spot_log('Ansage: ' . ansage_regel_kurz($a)); }
             @file_put_contents($merk, $lage);
-        } elseif ($a['regel'] !== 'AUS' && $a['regel'] !== 'KEIN_ZIEL') {
+        } elseif (!in_array($a['regel'], array('AUS', 'KEIN_ZIEL', 'KEIN_TEXT'), true)) {     // KEIN_TEXT: alles war nur fuer SignalBot
             spot_log('Ansage entfaellt: ' . ansage_regel_kurz($a));
         }
     }
     flock($fh, LOCK_UN);
     fclose($fh);
+    // was waehrend des Sendens dazukam, traf auf die Sperre
+    if ($noch > 0 && spot_ansage_warte(function ($alt) { return array($alt, count($alt)); })) { spot_ansage_senden($jetzt, $noch - 1); }
     return $erg;
 }
 
@@ -5195,6 +5183,16 @@ function spot_schwelle_datei() {
     return spot_datadir() . '/schwelle.json';
 }
 
+/** Der Zustand, auch aus dem Ersatz (meldung.php); nur der Minutenlauf schreibt ihn von dort zurueck ($heilen). */
+function spot_schwelle_zustand($heilen = false) {
+    $f = spot_schwelle_datei();
+    if ($heilen) {
+        meld_merker_lesen($f);
+    }
+    $ersatz = meld_merker_ersatz($f);
+    return spot_schwelle_json_lesen(is_file($ersatz) ? $ersatz : $f);
+}
+
 /** Der Puls (Zeit, gesehener Preis, Ereignis) liegt im fluechtigen Zwischenspeicher und wird bei jedem
  *  Minutenlauf geschrieben - die Pruefzeile im Reiter Test misst daran, ob der Minutenlauf rechnet. */
 function spot_schwelle_pulsdatei() {
@@ -5240,7 +5238,7 @@ function spot_schwelle_pruefen($st, $jetzt = null) {
     $jetzt = $jetzt === null ? time() : (int) $jetzt;
     $e = spot_schwelle_einstellung();
     $f = spot_schwelle_datei();
-    $alt = spot_schwelle_json_lesen($f);
+    $alt = spot_schwelle_zustand(true);
     if (!$e['ein'] && !$alt) {
         if (is_file(spot_schwelle_pulsdatei())) {
             @unlink(spot_schwelle_pulsdatei());
@@ -5251,14 +5249,14 @@ function spot_schwelle_pruefen($st, $jetzt = null) {
     $preis = (is_array($st) && isset($st['cur'])) ? $st['cur'] : null;
     list($neu, $ereignis) = spot_schwelle_schritt($alt, $preis, $gueltig, $e, $jetzt);
     if ($ereignis === 'aus') {
-        @unlink($f);
+        meld_merker_schreiben($f, '');
         @unlink(spot_schwelle_pulsdatei());
         spot_log('Schwellen-Push ausgeschaltet - Zustand verworfen, es geht keine Meldung mehr hinaus.');
         return 'aus';
     }
     spot_schwelle_ablegen(spot_schwelle_pulsdatei(),
         array('ts' => $jetzt, 'preis' => $gueltig ? (float) $preis : null, 'ereignis' => $ereignis));
-    if ($neu != $alt && !spot_schwelle_ablegen($f, $neu)) {
+    if ($neu != $alt && meld_merker_schreiben($f, json_encode($neu)) === '') {
         spot_log('Schwellen-Push: Zustand nicht schreibbar (' . $f . ') - keine Meldung, der naechste Lauf versucht es noch einmal.');
         return 'schreibfehler';
     }
@@ -5300,7 +5298,7 @@ function spot_schwelle_werte($st = null, $jetzt = null) {
     $jetzt = $jetzt === null ? time() : (int) $jetzt;
     $aus = array('unter' => 0, 'meld_u' => 0, 'meld_o' => 0);
     $e = spot_schwelle_einstellung();
-    $z = spot_schwelle_json_lesen(spot_schwelle_datei());
+    $z = spot_schwelle_zustand();
     if (!$e['ein'] || !$z) {
         return $aus;
     }
@@ -5376,7 +5374,7 @@ function spot_schwelle_lage($jetzt = null) {
     if (!isset($puls['preis']) || !is_numeric($puls['preis'])) {
         return array(2, sprintf(spot_t('PRUEFTEXT.SCHWELLE_OHNE_PREIS'), max(0, $alter)));
     }
-    $z = spot_schwelle_json_lesen(spot_schwelle_datei());
+    $z = spot_schwelle_zustand();
     if (!isset($z['ct']) || !is_numeric($z['ct']) || abs((float) $z['ct'] - $e['ct']) > 1e-9
         || !isset($z['hyst']) || !is_numeric($z['hyst']) || abs((float) $z['hyst'] - $e['hyst']) > 1e-9) {
         return array(2, spot_t('PRUEFTEXT.SCHWELLE_NEU'));
@@ -5445,20 +5443,20 @@ function spot_announce_check() {
      * ganz ausfaellt (Neustart, Update), kostet die Ansage. Dort kostete
      * es den Bericht des ganzen Monats, hier die Ansage der ganzen Stunde.
      *
-     * Zweimal kann sie dadurch nicht kommen: der Merker said_<YmdH> steht
-     * schon und traegt die Stunde im Namen. */
+     * Zweimal kann sie dadurch nicht kommen: der Merker said traegt die
+     * Stunde der letzten Ansage. */
     if (spot_meld_will('preis', $cfg) && $st['ok'] && (int) date('i') < 5) {     // 1.2.58: Ansage oder Meldung an SignalBot
-        $flag = spot_tmpdir() . '/said_' . date('YmdH');
-        if (!is_file($flag)) {
+        $flag = spot_tmpdir() . '/said';
+        if (meld_merker_lesen($flag) !== date('YmdH') && !is_file($flag . '_' . date('YmdH'))) {     // said_<Stunde>: Merker der Vorfassung
             $sel = spot_hour_selected();
             $neg = !empty($cfg['notify']['negative']) && $st['neg'];
             $skip = $sel && !empty($cfg['notify']['only_cheap']) && $st['cur'] > (float) $cfg['cheap'] && !$st['neg'];
             if (($sel || $neg) && !$skip) {
-                @file_put_contents($flag, '1');
+                meld_merker_schreiben($flag, date('YmdH'));
                 $txt = spot_announce_text();
                 if ($txt !== '') {
                     spot_ansage_token_pflegen($cfg);
-                    spot_ansage_legen(array(array('schluessel' => 'preis', 'text' => $txt)));     // 1.2.43: eigener Vorgang, Regeln aus dem Stamm
+                    spot_ansage_legen(array(array('schluessel' => 'preis', 'text' => $txt, 'sperre_max' => 5)));     // 1.2.43: eigener Vorgang, Regeln aus dem Stamm
                 }
             }
         }
@@ -5480,11 +5478,6 @@ function spot_announce_check() {
         }
     }
     // Alte Merker aufraeumen
-    foreach (glob(spot_tmpdir() . '/said_*') ?: array() as $f) {
-        if (time() - (int) filemtime($f) > 7200) {
-            @unlink($f);
-        }
-    }
     spot_merker_aufraeumen('tomorrow_*', 'tomorrow_' . date('Ymd'));
     // Merker frueherer Monatsberichte: den des laufenden Monats behalten.
     spot_merker_aufraeumen('monatsbericht_*', 'monatsbericht_' . date('Ym'));
@@ -8075,7 +8068,7 @@ if (!function_exists('spot_meld_block')) {
  *
  * Auftrag des Hausherrn 23.11.2026, Entscheidungen 23./24.11.2026: dieselben Anlaesse wie die Ansage, eigener Haken je
  * Anlass, ab Werk aus; Sperre, Bremse und Versand im Modul. Die Erkennung laeuft auch ohne Ausgabeart, wenn eine Meldung
- * eingeschaltet ist (spot_meld_aktiv()), und legt einen Anlass hin, wenn Ansage ODER Meldung ihn will
+ * eingeschaltet ist, und legt einen Anlass hin, wenn Ansage ODER Meldung ihn will
  * (spot_meld_will()); der Sender trennt die Wege wieder (spot_meld_nur_ansage()).
  */
 
@@ -8112,12 +8105,6 @@ function spot_meld_bean($cfg = null)
     if ($cfg === null) { $cfg = spot_config(); }
     list(, $f) = meld_block(is_array($cfg) && array_key_exists('meldung', $cfg) ? $cfg['meldung'] : null, spot_meld_anlaesse(), spot_meld_haken_vorgabe());
     return $f;
-}
-
-/** Ist irgendein Anlass zur Meldung eingeschaltet? Dann laeuft die Erkennung auch ohne Ausgabeart. */
-function spot_meld_aktiv($cfg = null)
-{
-    return meld_irgendein_an(spot_meld_block($cfg));
 }
 
 /** Will die Ansage ODER die Meldung diesen Anlass? */

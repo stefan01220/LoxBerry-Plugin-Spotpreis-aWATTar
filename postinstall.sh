@@ -159,8 +159,7 @@ fi
 # Zweitschrift; spot_config_save() loescht es nach dem ersten erfolgreichen
 # Speichern. Es heisst marke_*, damit preupgrade.sh und der Abschnitt unten es
 # wie die uebrigen Merker ueber ein Update tragen. Bei einer Aktualisierung
-# wird es hier nicht angelegt. Rechte wie die Merker aus spot_merker_setzen():
-# die der Umgebung (umask), wie dort beim Anlegen.
+# wird es hier nicht angelegt.
 if [ "$SP_MARKE" = "0" ]; then
     SP_FRISCH="$BASE/data/plugins/$PFOLDER/marke_frisch"
     if [ ! -s "$SP_FRISCH" ]; then

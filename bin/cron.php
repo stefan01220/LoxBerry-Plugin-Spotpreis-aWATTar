@@ -245,8 +245,7 @@ spot_marstek_control($st); // nur aktiv, wenn in den Einstellungen eingeschaltet
  * falsch: /tmp ist auf dem LoxBerry fluechtig. Ein Neustart am Monatsersten
  * um 10 Uhr - und der Bericht kaeme ein ZWEITES Mal, samt Ansage. Der
  * Merker liegt deshalb in data/plugins/<ordner>, das Neustart und
- * Plugin-Update uebersteht. spot_merker_setzen() legt ihn mit fopen($f,'x')
- * an: schlaegt fehl, wenn er schon da ist, und zwar unteilbar.
+ * Plugin-Update uebersteht (spot_merker_setzen()).
  *
  * W17 (Gruppe 27, 1.2.39; Bauart Octopus oc_cron): der Vormonat wird am
  * SCHLUESSEL gesucht (spot_vormonat_eintrag()). history.csv schreibt die Zeile
